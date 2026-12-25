@@ -4,6 +4,7 @@
 import asyncio
 import json
 import os
+import shlex
 import signal
 
 
@@ -83,6 +84,16 @@ class OpenUbi:
         process = self.downloads.get(game_id)
         if process and process.returncode is None:
             process.send_signal(signal.SIGTERM)
+
+    async def keepalive(self):
+        """Вызывать раз в несколько часов, чтобы сессия не истекла."""
+        await self.run("keepalive")
+
+    async def resolve(self, game_id):
+        """exe, start_dir и options для ярлыка Steam на саму игру."""
+        plan = await self.run("resolve", game_id)
+        plan["options"] = f"{shlex.quote(self.binary)} steam {int(game_id)} %command%"
+        return plan
 
     async def remove(self, game_id):
         await self.run("remove", game_id)

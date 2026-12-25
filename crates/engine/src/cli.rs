@@ -35,10 +35,16 @@ enum Cmd {
         /// Use Steam's browser (works in Game Mode; needs Decky Loader).
         #[arg(long, conflicts_with = "ticket")]
         steam: bool,
+        /// With --steam: only announce the page's address, for a plugin that
+        /// opens it in Steam itself.
+        #[arg(long, requires = "steam")]
+        no_open: bool,
         /// Read a `ubi_v1` ticket copied from a browser from standard input.
         #[arg(long)]
         ticket: bool,
     },
+    /// Renew the session if it was not used for a while.
+    Keepalive,
     /// Forget the session on this computer.
     Logout,
     /// List the account's games.
@@ -69,6 +75,15 @@ enum Cmd {
         #[arg(long)]
         fast: bool,
     },
+    /// For a Steam shortcut to the game's own exe, as its launch options:
+    /// `openubi-cli steam ID %command%`.
+    Steam {
+        product_id: u32,
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, required = true)]
+        command: Vec<String>,
+    },
+    /// The game's own exe and what to put in a Steam shortcut to it.
+    Resolve { product_id: u32 },
     /// Start the game's own settings program, if it has one.
     Settings { product_id: u32 },
     /// Delete a game's files. Saves and mods in its folder stay.
@@ -154,28 +169,37 @@ async fn dispatch(cmd: Cmd) -> Result<()> {
     // All games share the official client, which is closed after each of
     // them: a second one would lose it under its feet.
     let _client = match &cmd {
-        Cmd::Play { .. } | Cmd::Settings { .. } | Cmd::Connect { cmd: ConnectCmd::Setup { .. } | ConnectCmd::Open | ConnectCmd::Signin } => {
+        Cmd::Play { .. } | Cmd::Steam { .. } | Cmd::Settings { .. } | Cmd::Connect { cmd: ConnectCmd::Setup { .. } | ConnectCmd::Open | ConnectCmd::Signin } => {
             let file = std::fs::File::create(config::data_dir()?.join("client.lock"))?;
             if file.try_lock().is_err() {
-                bail!("a game or Ubisoft Connect is already running");
+                let error = anyhow::anyhow!("a game or Ubisoft Connect is already running");
+                if let Cmd::Steam { product_id, .. } = &cmd {
+                    note_launch(*product_id, "ended", Some(&error));
+                }
+                return Err(error);
             }
             Some(file)
         }
         _ => None,
     };
     match cmd {
-        Cmd::Login { steam, ticket } => {
+        Cmd::Login { steam, no_open, ticket } => {
             let session = if ticket {
                 let mut line = String::new();
                 std::io::stdin().read_line(&mut line)?;
                 sign_in_with_ticket(&line).await?
             } else if steam {
-                steam_login::run().await?
+                steam_login::run(!no_open).await?
             } else {
                 login::via_browser().await?
             };
             sign_in(&session)?;
             println!("Signed in as {}", session.name_on_platform);
+            Ok(())
+        }
+        Cmd::Keepalive => {
+            let renewed = session::keep_alive().await?;
+            emit(serde_json::json!({ "event": "session", "renewed": renewed }));
             Ok(())
         }
         Cmd::Logout => sign_out(),
@@ -184,6 +208,12 @@ async fn dispatch(cmd: Cmd) -> Result<()> {
         Cmd::Install { product_id, path, verify } => do_install(product_id, path, verify).await,
         Cmd::Locate { product_id, path } => locate(product_id, &path).await,
         Cmd::Play { product_id, fast } => play(product_id, fast).await,
+        Cmd::Steam { product_id, command } => {
+            let result = steam(product_id, &command).await;
+            note_launch(product_id, "ended", result.as_ref().err());
+            result
+        }
+        Cmd::Resolve { product_id } => resolve(product_id).await,
         Cmd::Settings { product_id } => game_settings(product_id).await,
         Cmd::Remove { product_id } => {
             let (path, gone) = remove(product_id)?;
@@ -270,6 +300,7 @@ fn status() -> Result<()> {
         emit(serde_json::json!({
             "event": "status", "version": env!("CARGO_PKG_VERSION"),
             "signed_in": session.is_some(), "account": session.map(|a| a.name_on_platform),
+            "prefix": connect::prefix().ok(), "launch": last_launch(),
             "connect_installed": connect::is_installed(), "connect_signed_in": signed_in,
             "installs": games,
         }));
@@ -308,7 +339,9 @@ async fn do_install(product_id: u32, path: Option<PathBuf>, verify: bool) -> Res
     let settings = Settings::load();
     let (mut demux, mut ticket) = session::connect().await?;
     let game = owned(&mut demux, product_id).await?;
-    let name = games::name_and_exe(game.configuration.as_deref().unwrap_or("")).0.unwrap_or_else(|| product_id.to_string());
+    let (name, exe_rel) = games::name_and_exe(game.configuration.as_deref().unwrap_or(""));
+    let name = name.unwrap_or_else(|| product_id.to_string());
+    let _ = config::save_launch_cache(product_id, &config::LaunchCache { exe_rel: exe_rel.unwrap_or_default(), name: name.clone() });
     let manifest = games::latest_manifest(&mut demux, game.latest_manifest, product_id).await?;
 
     let known = Installs::load().0.get(&product_id).cloned();
@@ -441,12 +474,9 @@ async fn configuration(product_id: u32) -> Result<String> {
     Ok(owned(&mut demux, product_id).await?.configuration.unwrap_or_default())
 }
 
-async fn play(product_id: u32, fast: bool) -> Result<()> {
-    let game = installed(product_id)?;
+/// The game's own program.
+async fn game_exe(product_id: u32, game: &Install, fast: bool) -> Result<PathBuf> {
     let dir = &game.path;
-    let line = Settings::load().launch_options.remove(&product_id).unwrap_or_default();
-    let options = Options::parse(&line)?;
-
     // Ownership is Connect's call when it starts the game; this is a quick
     // refusal for a definite "not owned", and tells which exe to follow.
     // Offline, the answer from the last launch serves.
@@ -473,6 +503,58 @@ async fn play(product_id: u32, fast: bool) -> Result<()> {
             .or_else(|| games::find_main_exe(dir))
             .with_context(|| format!("no game program in {}; try checking its files", dir.display()))?;
     }
+    Ok(exe)
+}
+
+fn last_launch() -> Option<serde_json::Value> {
+    serde_json::from_str(&std::fs::read_to_string(config::data_dir().ok()?.join("launch.json")).ok()?).ok()
+}
+
+/// Told to a plugin through a file, since a game's launch has no other way to
+/// reach it.
+fn note_launch(product_id: u32, phase: &str, error: Option<&anyhow::Error>) {
+    let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let note = serde_json::json!({ "id": product_id, "phase": phase, "at": at, "error": error.map(|e| format!("{e:#}")) });
+    if let Ok(dir) = config::data_dir() {
+        let _ = config::write_private(&dir.join("launch.json"), &note.to_string());
+    }
+}
+
+async fn steam(product_id: u32, command: &[String]) -> Result<()> {
+    let command = connect::SteamCommand::parse(command)?;
+    let game = installed(product_id)?;
+    let exe = game_exe(product_id, &game, true).await?;
+    note_launch(product_id, if connect::is_installed() { "starting" } else { "first_setup" }, None);
+    let mut placed = launch::Deployment::begin(&game.path);
+    launch::clean_legacy_shims(&game.path);
+    let result = match launch::deploy_eax(&mut placed, exe.parent().unwrap_or(&game.path), &exe) {
+        Ok(()) => connect::launch_from_steam(product_id, &game.path, &exe, &command).await,
+        Err(e) => Err(e),
+    };
+    placed.restore();
+    result
+}
+
+async fn resolve(product_id: u32) -> Result<()> {
+    let game = installed(product_id)?;
+    let known = config::load_launch_cache(product_id).ok().flatten().is_some();
+    let exe = game_exe(product_id, &game, known).await?;
+    let start_dir = exe.parent().unwrap_or(&game.path);
+    if json() {
+        emit(serde_json::json!({ "event": "resolved", "id": product_id, "name": game.name, "exe": exe, "start_dir": start_dir }));
+    } else {
+        println!("{}", exe.display());
+    }
+    Ok(())
+}
+
+async fn play(product_id: u32, fast: bool) -> Result<()> {
+    let game = installed(product_id)?;
+    let dir = &game.path;
+    let line = Settings::load().launch_options.remove(&product_id).unwrap_or_default();
+    let options = Options::parse(&line)?;
+
+    let exe = game_exe(product_id, &game, fast).await?;
     println!("[launch] {}: {}", game.name, exe.display());
     emit(serde_json::json!({ "event": "starting", "id": product_id, "name": game.name }));
     connect::setup().await?;

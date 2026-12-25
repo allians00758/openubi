@@ -59,6 +59,10 @@ pub fn has_login(prefix: &Path) -> bool {
     std::fs::metadata(d.join("ConnectSecureStorage.dat")).map(|m| m.len() > 0).unwrap_or(false)
 }
 
+/// The Proton folder Steam chose for the shortcut this runs in. Everything
+/// done in the prefix then uses that one, so versions are not mixed.
+static STEAM_PROTON: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
 /// A `umu-run` command in the Connect prefix with the client's DLL overrides.
 fn wine(prefix: &Path) -> Result<Command> {
     wine_with(prefix, &Options::default())
@@ -85,6 +89,14 @@ fn wine_with(prefix: &Path, options: &Options) -> Result<Command> {
         .env("WINEDEBUG", "-all")
         .env("PROTONPATH", proton)
         .stdin(std::process::Stdio::null());
+    if let Some(proton) = STEAM_PROTON.get() {
+        // Steam's own libraries and overlay are for the game, not for tools.
+        cmd.env("PROTONPATH", proton).env_remove("LD_PRELOAD").env_remove("LD_LIBRARY_PATH");
+    }
+    // By default Proton waits until nothing runs in the prefix any more.
+    if client_running() {
+        cmd.env("PROTON_VERB", "run");
+    }
     for (name, value) in &options.env {
         if name == "WINEDLLOVERRIDES" {
             cmd.env(name, format!("mscoree,mshtml=;{value}"));
@@ -351,6 +363,10 @@ pub async fn signin() -> Result<()> {
 /// Connect's processes. It can linger after a game (Heroic sees the same and
 /// uses `pkill -f Ubisoft -9`), which would keep Steam showing "Playing".
 const CONNECT_IMAGES: &[&str] = &["upc.exe", "UbisoftConnect.exe", "UplayWebCore.exe", "UplayService.exe", "UbisoftGameLauncher.exe", "UbisoftGameLauncher64.exe", "UplayCrashReporter.exe", "UbisoftExtension.exe", "UpcElevationService.exe"];
+
+fn client_running() -> bool {
+    CONNECT_IMAGES.iter().any(|i| process_running(i))
+}
 
 /// Make Connect quit: politely through Wine first, then kill what is left.
 pub fn stop(prefix: &Path) {
@@ -837,6 +853,211 @@ pub fn launch_game(product_id: u32, dir: &Path, exe: &Path, options: &Options) -
     Ok(())
 }
 
+/// Files of Connect's remembered login, in its AppData.
+const LOGIN_FILES: &[&str] = &["ConnectSecureStorage.dat", "user.dat", "user.vdat"];
+
+/// Connect rewrites its login while it runs, and being killed at the wrong
+/// moment (Steam's "Exit game") has signed it out. This keeps a copy from the
+/// last clean end, and puts it back only if a run did not end cleanly and the
+/// login is gone; after a sign-out by the user nothing comes back.
+struct LoginGuard {
+    login: PathBuf,
+    copy: PathBuf,
+    marker: PathBuf,
+}
+
+impl LoginGuard {
+    fn begin(prefix: &Path) -> Self {
+        let guard = Self {
+            login: prefix.join(APPDATA_DIR),
+            copy: prefix.join(".openubi-login"),
+            marker: prefix.join(".openubi-running"),
+        };
+        if guard.marker.exists() && !has_login(prefix) && guard.copy.is_dir() {
+            println!("[connect] the last run was cut off; restoring the remembered login");
+            guard.copy_files(&guard.copy, &guard.login);
+        }
+        let _ = std::fs::write(&guard.marker, "");
+        guard
+    }
+
+    /// After Connect has ended by itself or was asked to.
+    fn finish(self, prefix: &Path) {
+        if has_login(prefix) {
+            use std::os::unix::fs::DirBuilderExt;
+            let _ = std::fs::DirBuilder::new().mode(0o700).recursive(true).create(&self.copy);
+            self.copy_files(&self.login, &self.copy);
+        }
+        let _ = std::fs::remove_file(&self.marker);
+    }
+
+    fn copy_files(&self, from: &Path, to: &Path) {
+        for name in LOGIN_FILES {
+            if from.join(name).is_file() {
+                let part = to.join(format!("{name}.openubi-tmp"));
+                if std::fs::copy(from.join(name), &part).is_ok() {
+                    let _ = std::fs::rename(&part, to.join(name));
+                }
+            }
+        }
+    }
+}
+
+static ASKED_TO_STOP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+extern "C" fn on_signal(_: libc::c_int) {
+    ASKED_TO_STOP.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Steam's command for a shortcut: its runtime and Proton, then the game's
+/// exe, then what the user added.
+#[derive(Debug, PartialEq)]
+pub struct SteamCommand {
+    before: Vec<String>,
+    after: Vec<String>,
+}
+
+impl SteamCommand {
+    pub fn parse(command: &[String]) -> Result<Self> {
+        let is_exe = |arg: &String| {
+            let arg = arg.trim_matches('"').to_ascii_lowercase();
+            arg.starts_with('/') && arg.ends_with(".exe")
+        };
+        let at = command
+            .iter()
+            .position(is_exe)
+            .filter(|at| *at > 0)
+            .ok_or_else(|| anyhow!("Steam gave no Proton command; choose a Proton under Compatibility"))?;
+        Ok(Self { before: command[..at].to_vec(), after: command[at + 1..].to_vec() })
+    }
+
+    /// The folder of the Proton in it.
+    fn proton(&self) -> Option<String> {
+        self.before.iter().rev().find_map(|arg| {
+            let path = Path::new(arg);
+            (path.file_name()? == "proton").then(|| path.parent().map(|p| p.to_string_lossy().into_owned()))?
+        })
+    }
+
+    /// Runs `exe` the way Steam would have, but in the shared prefix.
+    fn start(&self, prefix: &Path, exe: &Path, args: &[String], join: bool) -> Result<Child> {
+        // umu keeps the prefix in the folder itself and links `pfx` to it.
+        if !prefix.join("pfx").exists() {
+            let _ = std::os::unix::fs::symlink(".", prefix.join("pfx"));
+        }
+        let verb = |arg: &String| if join { arg.replace("waitforexitandrun", "run") } else { arg.clone() };
+        let mut command = Command::new(&self.before[0]);
+        command
+            .args(self.before[1..].iter().map(verb))
+            .arg(exe)
+            .args(args)
+            .current_dir(exe.parent().unwrap_or(prefix))
+            .env("STEAM_COMPAT_DATA_PATH", prefix)
+            .stdin(std::process::Stdio::null());
+        let own = std::env::var("WINEDLLOVERRIDES").unwrap_or_default();
+        command.env("WINEDLLOVERRIDES", format!("mscoree,mshtml=;{own}").trim_end_matches(';'));
+        launch::scrub_ubi_env(&mut command);
+        command.spawn().context("starting Steam's Proton command")
+    }
+}
+
+/// What to do next while following a game.
+#[derive(Debug, PartialEq)]
+enum Next {
+    Wait,
+    /// The exe ended without the game or the client having come up.
+    AskClient,
+    Done,
+}
+
+/// `played`: how long the game's programs have run so far; `gone`: how long
+/// none has. A game may start the client, end, and be started again by it, so
+/// a short run while the client is there is not the end.
+fn next(played: Duration, gone: Duration, client: bool, asked: bool) -> Next {
+    let settled = gone >= Duration::from_secs(12);
+    if !settled {
+        Next::Wait
+    } else if played >= Duration::from_secs(25) {
+        Next::Done
+    } else if client {
+        // Signing in, an agreement or an update in the client's window.
+        if gone >= Duration::from_secs(20 * 60) { Next::Done } else { Next::Wait }
+    } else if asked || played > Duration::ZERO && gone >= Duration::from_secs(60) {
+        Next::Done
+    } else {
+        Next::AskClient
+    }
+}
+
+/// Starts a game by its own exe with the Proton command Steam made for the
+/// shortcut, in the prefix that all Ubisoft games share with the official
+/// client. The game finds the client there by itself, as on Windows. Returns
+/// when the game has ended and the client is closed.
+pub async fn launch_from_steam(product_id: u32, dir: &Path, exe: &Path, command: &SteamCommand) -> Result<()> {
+    if let Some(proton) = command.proton() {
+        let _ = STEAM_PROTON.set(proton);
+    }
+    setup().await?;
+    let prefix = prefix()?;
+    let client = connect_exe(&prefix).ok_or_else(|| anyhow!("Ubisoft Connect is not installed"))?;
+    ensure_registered(&prefix, product_id, dir)?;
+    let guard = LoginGuard::begin(&prefix);
+    // SAFETY: the handler only stores to an atomic.
+    unsafe {
+        let handler = on_signal as extern "C" fn(libc::c_int) as libc::sighandler_t;
+        libc::signal(libc::SIGTERM, handler);
+        libc::signal(libc::SIGINT, handler);
+    }
+    let image = exe.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
+    println!("[launch] starting {} with Steam's Proton", exe.display());
+    let mut children = vec![command.start(&prefix, exe, &command.after, false)?];
+    let (mut played, mut last, mut asked) = (Duration::ZERO, Instant::now(), false);
+    // Proton prepares the prefix first, so the game is only missed once its
+    // command has ended.
+    loop {
+        std::thread::sleep(Duration::from_millis(500));
+        if ASKED_TO_STOP.load(std::sync::atomic::Ordering::Relaxed) {
+            println!("[launch] asked to stop");
+            break;
+        }
+        let ended = children.iter_mut().all(|c| !matches!(c.try_wait(), Ok(None)));
+        let now = Instant::now();
+        if game_running(&image, dir) {
+            played += now - last.max(now - Duration::from_secs(5));
+            last = now;
+            continue;
+        }
+        if !ended && played == Duration::ZERO && !client_running() {
+            last = now;
+            continue;
+        }
+        match next(played, now - last, client_running(), asked) {
+            Next::Wait => {}
+            Next::Done => break,
+            Next::AskClient => {
+                println!("[launch] the game did not come up by itself; asking the client to start it");
+                asked = true;
+                last = now;
+                children.push(command.start(&prefix, &client, &[format!("uplay://launch/{product_id}/0")], true)?);
+            }
+        }
+    }
+    println!("[launch] ended; closing Ubisoft Connect");
+    stop(&prefix);
+    guard.finish(&prefix);
+    for child in &mut children {
+        if matches!(child.try_wait(), Ok(None)) {
+            wait_for(|| !matches!(child.try_wait(), Ok(None)), Duration::from_secs(5));
+            let _ = child.kill();
+        }
+        let _ = child.wait();
+    }
+    if played == Duration::ZERO && !ASKED_TO_STOP.load(std::sync::atomic::Ordering::Relaxed) {
+        bail!("the game did not start; open Ubisoft Connect to see whether it wants a sign-in or an update");
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -851,6 +1072,49 @@ mod tests {
             host_path(Path::new("/pfx"), "C:/Program Files (x86)/Ubisoft/games/X/").unwrap(),
             Path::new("/pfx/drive_c/Program Files (x86)/Ubisoft/games/X")
         );
+    }
+
+    #[test]
+    fn reads_steams_command() {
+        let words = |s: &str| s.split('|').map(str::to_owned).collect::<Vec<_>>();
+        let c = SteamCommand::parse(&words(
+            "/s/reaper|SteamLaunch|--|/s/_v2-entry-point|--verb=waitforexitandrun|--|/s/Proton 10/proton|waitforexitandrun|/g/A B/game.exe|-x",
+        ))
+        .unwrap();
+        assert_eq!(c.after, ["-x"]);
+        assert_eq!(c.proton().as_deref(), Some("/s/Proton 10"));
+        assert!(SteamCommand::parse(&words("/g/game.exe")).is_err());
+        assert!(SteamCommand::parse(&words("/usr/bin/true")).is_err());
+    }
+
+    #[test]
+    fn follows_a_game_through_its_launcher() {
+        let s = Duration::from_secs;
+        assert_eq!(next(s(3), s(5), true, false), Next::Wait);
+        // Handed over to the client, which signs in first.
+        assert_eq!(next(s(3), s(300), true, false), Next::Wait);
+        assert_eq!(next(s(600), s(13), true, false), Next::Done);
+        assert_eq!(next(s(0), s(13), false, false), Next::AskClient);
+        assert_eq!(next(s(0), s(13), false, true), Next::Done);
+    }
+
+    #[test]
+    fn the_login_comes_back_only_after_a_cut_off_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let prefix = dir.path();
+        let login = prefix.join(APPDATA_DIR);
+        std::fs::create_dir_all(&login).unwrap();
+        let file = login.join("ConnectSecureStorage.dat");
+        std::fs::write(&file, "login").unwrap();
+        LoginGuard::begin(prefix).finish(prefix);
+        // Signed out by the user, everything ended cleanly.
+        std::fs::remove_file(&file).unwrap();
+        let guard = LoginGuard::begin(prefix);
+        assert!(!has_login(prefix));
+        // Killed: no finish.
+        drop(guard);
+        LoginGuard::begin(prefix).finish(prefix);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "login");
     }
 
     #[test]

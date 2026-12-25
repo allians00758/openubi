@@ -210,7 +210,10 @@ fn auth_from_login_data(d: &serde_json::Value) -> Auth {
 }
 
 /// Open the login page in Steam, wait for the sign-in, and return the session.
-pub async fn run() -> Result<Auth> {
+///
+/// With `open` false the page is opened by whoever reads the `open_url` event:
+/// a Decky plugin can do that inside Steam itself.
+pub async fn run(open: bool) -> Result<Auth> {
     let port = cdp_port();
     targets(port).await.context(
         "Steam's browser debugger is off. It is on whenever Decky Loader is installed; \
@@ -220,12 +223,16 @@ pub async fn run() -> Result<Auth> {
 
     let url = login_url();
     println!("[login] opening Ubisoft's login page in Steam...");
-    std::process::Command::new("steam")
+    if !open {
+        crate::cli::emit(serde_json::json!({ "event": "open_url", "url": url }));
+    } else {
+        std::process::Command::new("steam")
         .arg(format!("steam://openurl/{url}"))
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .spawn()
         .context("running `steam` to open the login page")?;
+    }
 
     // Find the tab we just opened.
     let deadline = Instant::now() + Duration::from_secs(60);

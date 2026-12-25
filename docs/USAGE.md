@@ -76,6 +76,7 @@ openubi install 273 --path /run/media/deck/SD/Games/Game
 openubi install 273 --verify
 openubi play 273
 openubi play 273 --fast
+openubi steam 273 %command%     # только в параметрах запуска Steam
 openubi settings 273
 openubi remove 273
 openubi locate 273 /home/deck/Games/Game

@@ -105,34 +105,58 @@ openubi-cli --json install 273
 - **Обновление:** тот же `install`. **Проверка и починка:** `install 273 --verify`.
 - **Удаление:** `remove 273`. Сохранения и моды в папке игры остаются.
 
-## Быстрый запуск
+## Запуск из Steam со своего exe
+
+Так сделано в SDH Game Data. Цель ярлыка это настоящий exe игры, Proton запускает Steam, а `openubi-cli` стоит в параметрах запуска:
+
+```
+'/путь/к/openubi-cli' steam 273 %command%
+```
+
+Что для ярлыка нужно, говорит `resolve`:
 
 ```bash
-openubi-cli --json play 273 --fast
+openubi-cli --json resolve 273
 ```
 
-`--fast` пропускает запрос к серверам Ubisoft перед запуском. Лицензию всё равно проверяет сам клиент Ubisoft. Время старта клиента `--fast` не сокращает. Процесс живёт, пока идёт игра, и закрывает клиент после неё. Одновременно может идти одна игра.
-
-**В игровом режиме запускайте через ярлык Steam, а не из backend плагина.** Иначе gamescope не покажет окно игры, а Steam не даст управление и оверлей. Ярлык создаётся один раз, во frontend плагина:
-
-```ts
-// cli: полный путь к bin/openubi-cli внутри папки плагина
-async function addGame(cli: string, id: number, name: string): Promise<number> {
-  const appId = await SteamClient.Apps.AddShortcut(name, cli, "", "");
-  SteamClient.Apps.SetShortcutName(appId, name);
-  SteamClient.Apps.SetShortcutExe(appId, `"${cli}"`);
-  SteamClient.Apps.SetShortcutStartDir(appId, '"/home/deck"');
-  SteamClient.Apps.SetAppLaunchOptions(appId, `play ${id} --fast`);
-  return appId; // сохраните: по нему игра запускается дальше
-}
-
-function runGame(appId: number) {
-  const gameId = ((BigInt(appId) << 32n) | 0x02000000n).toString();
-  SteamClient.Apps.RunGame(gameId, "", -1, 100);
-}
+```json
+{"event":"resolved","id":273,"name":"...","exe":"/home/deck/Games/OpenUbi/.../game.exe","start_dir":"/home/deck/Games/OpenUbi/..."}
 ```
 
-Совместимость (Proton) в свойствах ярлыка не включайте: `openubi-cli` это программа Linux, Proton она запускает сама. `SteamClient` это внутренний интерфейс Steam, Valve может его менять.
+Поставьте `exe` как Target, `start_dir` как Start In и выберите ярлыку Proton. Что делает `steam`:
+
+1. При первом запуске ставит официальный клиент Ubisoft в общий префикс.
+2. Прописывает там папку игры, как это сделал бы её установщик.
+3. Запускает exe игры командой Steam, меняя только папку префикса. Игра сама находит клиент, как в Windows. `uplay://` не используется.
+4. Следит за игрой. Если она поднимается через промежуточный лаунчер, это не считается выходом. Если exe завершился, а клиент так и не появился, просит клиент запустить игру.
+5. После выхода вежливо закрывает клиент, иначе Steam показывал бы, что игра идёт.
+
+**Официальный клиент остаётся в префиксе**: библиотеки игр Ubisoft проверяют лицензию через него. Собственный exe игры его не заменяет.
+
+Итог последнего запуска лежит в `status` → `launch`: `id`, `phase` (`first_setup`, `starting`, `ended`), `at`, `error`.
+
+Без Steam, например в режиме рабочего стола, есть `openubi-cli play 273 --fast`.
+
+## Чтобы вход не слетал
+
+- **Один префикс на все игры**, `~/.local/share/openubi/connect-prefix`. Не копируйте его для каждой игры: Ubisoft при каждом продлении меняет токен, и копии выбивают друг друга.
+- **Сохранённый вход клиента** копируется после каждого нормального завершения. Если игру закрыли принудительно и файл входа пропал, он восстановится при следующем запуске.
+- **Сессия аккаунта** продлевается сама. Вызывайте `openubi-cli --json keepalive` раз в несколько часов: он обновит её, если прошло больше 12 часов. Процессы продлевают её по очереди.
+- **Данные вне папки плагина**, поэтому обновление плагина их не трогает.
+
+Если пользователь сменил пароль или завершил все сеансы на сайте Ubisoft, войти придётся заново.
+
+Используйте для всех игр Ubisoft одну версию Proton: префикс у них общий.
+
+## Вход из интерфейса Steam
+
+`login --steam --no-open` не открывает страницу сам, а сообщает её адрес:
+
+```json
+{"event":"open_url","url":"https://connect.ubisoft.com/login?..."}
+```
+
+Во frontend: `Navigation.NavigateToExternalWeb(url)`. Команда ждёт входа, сохраняет сессию и закрывает страницу.
 
 ## Backend плагина
 

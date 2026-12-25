@@ -129,6 +129,11 @@ pub fn save_auth(auth: &Auth) -> Result<()> {
     write_private(&path, &body)
 }
 
+/// How long ago the session was last stored.
+pub fn auth_age() -> Option<std::time::Duration> {
+    std::fs::metadata(auth_path().ok()?).ok()?.modified().ok()?.elapsed().ok()
+}
+
 pub fn load_auth() -> Result<Option<Auth>> {
     let path = auth_path()?;
     if !path.exists() {

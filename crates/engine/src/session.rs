@@ -70,7 +70,38 @@ async fn new_demux_ticket() -> Result<String> {
     Ok(exchanged.ticket)
 }
 
+/// Renews a session that has not been used for a while, so that it does not
+/// run out between two uses. Returns whether it did.
+pub async fn keep_alive() -> Result<bool> {
+    let session = config::load_auth()?.filter(|a| !a.ticket.is_empty()).ok_or(SignInNeeded)?;
+    if !session.is_expired() && config::auth_age().is_some_and(|age| age < std::time::Duration::from_secs(12 * 3600)) {
+        return Ok(false);
+    }
+    renew(&session).await?;
+    Ok(true)
+}
+
+/// Every renewal replaces the rememberMe ticket, and the old one stops
+/// working: two processes that renew at once would sign each other out. So
+/// they take turns, and the second uses what the first got.
 async fn renew(session: &config::Auth) -> Result<config::Auth> {
+    let lock = std::fs::File::create(config::data_dir()?.join("auth.lock"))?;
+    let lock = tokio::task::spawn_blocking(move || lock.lock().map(|()| lock)).await??;
+    let stored = config::load_auth()?.ok_or(SignInNeeded)?;
+    if stored.ticket != session.ticket && !stored.is_expired() {
+        return Ok(stored);
+    }
+    let mut result = renew_once(&stored).await;
+    // One refusal can be a hiccup; signing in again is not asked for lightly.
+    if result.as_ref().is_err_and(|e| e.downcast_ref::<SignInNeeded>().is_some()) && !stored.remember_me_ticket.is_empty() {
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        result = renew_once(&stored).await;
+    }
+    drop(lock);
+    result
+}
+
+async fn renew_once(session: &config::Auth) -> Result<config::Auth> {
     if session.remember_me_ticket.is_empty() {
         return Err(SignInNeeded.into());
     }

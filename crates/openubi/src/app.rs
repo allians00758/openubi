@@ -466,7 +466,7 @@ impl App {
                 return Task::perform(
                     async move {
                         let session = match via {
-                            LoginVia::Steam => steam_login::run().await?,
+                            LoginVia::Steam => steam_login::run(true).await?,
                             LoginVia::Browser => login::via_browser().await?,
                             LoginVia::Ticket => cli::sign_in_with_ticket(&ticket).await?,
                         };
