@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=OpenUbi
+GenericName=Game launcher
+GenericName[ru]=Запуск игр
+Comment=Unofficial launcher for Ubisoft Connect games
+Comment[ru]=Неофициальный клиент для игр Ubisoft Connect
+Exec=openubi
+Icon=openubi
+Categories=Game;
+Terminal=false
+StartupWMClass=openubi

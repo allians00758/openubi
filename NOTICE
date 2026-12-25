@@ -1,0 +1,28 @@
+OpenUbi
+Licensed under the GNU General Public License, version 3 or later (LICENSE).
+
+An independent project, not affiliated with or endorsed by Ubisoft. "Ubisoft"
+and "Ubisoft Connect" are trademarks of Ubisoft Entertainment. No Ubisoft
+software, artwork or logo is included: the official client and the pictures
+of games are downloaded from Ubisoft's servers while the program runs.
+
+Built from:
+
+Optima, Copyright (C) 2026 Starkka15, GPL-3.0-or-later
+  https://github.com/Starkka15/Optima (commit 0d098ec)
+  crates/engine: sessions, the Demux protocol, downloads, launching through
+  the official client, the EAX audio shim. Changed: kept Demux ticket, resuming
+  inside files, languages, removing games, launch options, file updates.
+  Its protobuf schemas derive from the work of YoobieRE and UplayDB; its
+  launch approach follows xXJSONDeruloXx/ubi-cli-mvp.
+
+openbnet, Copyright (C) 2026 The openbnet contributors, GPL-3.0-or-later
+  https://github.com/GloriousEggroll/openbnet (commit 22661cd)
+  crates/runner: the umu lookup, Proton versions, launch options.
+  crates/weblogin: driving a browser. Changed: Flatpak browsers, localStorage.
+
+umu-launcher 1.4.4, GPL-3.0 (crates/runner/vendor/umu), unmodified
+  https://github.com/Open-Wine-Components/umu-launcher
+
+Noto Sans, Copyright 2022 The Noto Project Authors, SIL Open Font License 1.1
+  (crates/openubi/assets/OFL.txt)

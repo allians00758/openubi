@@ -1,0 +1,13 @@
+[package]
+name = "openubi-runner"
+description = "Finds umu-run (system or bundled) and installed Proton versions; from openbnet-runner"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+sha2 = "0.10"
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

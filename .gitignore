@@ -1,0 +1,5 @@
+/target
+/dist
+auth.toml
+demux.toml
+drm/signing/*.key

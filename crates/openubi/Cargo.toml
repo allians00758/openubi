@@ -1,0 +1,25 @@
+[package]
+name = "openubi"
+description = "Unofficial native Ubisoft Connect launcher for Linux"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+fake-server = ["openubi-engine/fake-server"]
+
+[dependencies]
+openubi-engine = { path = "../engine" }
+anyhow = "1"
+dirs = "5"
+# Pictures are decoded off the UI thread, so iced's own codecs stay out.
+iced = { version = "0.14", features = ["advanced", "image-without-codecs", "svg", "tokio"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
+libc = "0.2"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+rfd = { version = "0.18", default-features = false, features = ["xdg-portal"] }
+sha2 = "0.10"
+tokio = { version = "1", features = ["rt", "time"] }
+
+[dev-dependencies]
+iced_test = "0.14"
