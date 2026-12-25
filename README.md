@@ -16,35 +16,18 @@
 
 Нативна вся работа до запуска. Саму игру стартует **официальный клиент Ubisoft Connect** в Proton: он проверяет лицензию и DRM. OpenUbi сам ставит его при первом запуске (`~/.local/share/openubi/connect-prefix`), в нём нужно один раз войти с отметкой «запомнить меня», а после игры он закрывается. Защита игр не обходится; без лицензии игра не скачается и не запустится.
 
-## Установка
+## Документация
 
-AppImage: скачать, сделать исполняемым, запустить. Либо архив `openubi-x86_64.tar.gz` и `install.sh` из него (ставит в `~/.local/bin`, root не нужен).
+| Документ | О чём |
+|---|---|
+| [docs/USAGE.md](docs/USAGE.md) | установка, вход, загрузка, запуск, командная строка, решение проблем |
+| [docs/PLUGIN.md](docs/PLUGIN.md) | `openubi-cli`: JSON, авторизация, список игр, быстрый запуск, модуль для Decky |
+| [docs/BUILDING.md](docs/BUILDING.md) | сборка на Steam Deck и других системах, тесты, выпуск релиза |
+| [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | как это устроено и где что менять |
 
-## Командная строка
+## Состояние
 
-    openubi login --steam        # вход через Steam; без --steam через браузер
-    openubi list                 # игры аккаунта
-    openubi install <id>         # скачать, обновить; --verify проверить файлы
-    openubi play <id>
-    openubi remove <id>
-    openubi connect setup --installer UbisoftConnectInstaller.exe
-    openubi connect status
-
-### Для плагинов: `openubi-cli`
-
-Та же командная строка без окна, с выводом в JSON. Описание и готовый модуль для Decky: [docs/PLUGIN.md](docs/PLUGIN.md).
-
-Журналы: `~/.local/share/openubi/logs`.
-
-## Сборка
-
-Нужны Rust 1.95+ и `protoc`.
-
-    cargo build --release -p openubi
-    cargo test --workspace
-    cargo test -p openubi-engine --features fake-server --test end_to_end
-
-Последняя команда прогоняет вход, загрузку, обновление и удаление на поддельном сервере.
+Версия 0.1.0, ранняя. Загрузка, обновление, починка и удаление проверены на поддельном сервере; вход через страницу Ubisoft и запуск игр в настоящем Proton ещё нет.
 
 ## Важно
 

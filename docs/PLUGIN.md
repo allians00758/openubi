@@ -185,4 +185,4 @@ class Plugin:
 
 ## Лицензия
 
-GPL-3.0-or-later. Если плагин распространяется вместе с `openubi-cli`, приложите `LICENSE` и `NOTICE` и ссылку на исходный код: https://github.com/allians00758/sdh-optiscaler-build/tree/openubi. `openubi.py` тоже под GPL.
+GPL-3.0-or-later. Если плагин распространяется вместе с `openubi-cli`, приложите `LICENSE` и `NOTICE` и ссылку на исходный код: https://github.com/allians00758/openubi. `openubi.py` тоже под GPL.
