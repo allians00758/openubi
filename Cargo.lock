@@ -2884,6 +2884,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "openubi-cli"
+version = "0.1.0"
+dependencies = [
+ "openubi-engine",
+]
+
+[[package]]
 name = "openubi-engine"
 version = "0.1.0"
 dependencies = [

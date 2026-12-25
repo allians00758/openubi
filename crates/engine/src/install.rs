@@ -615,6 +615,12 @@ impl Progress {
         self.done += n;
         if self.done - self.last_emit >= self.step {
             self.last_emit = self.done;
+            if crate::cli::json() {
+                crate::cli::emit(serde_json::json!({
+                    "event": "progress", "done": self.done, "total": self.total, "file": label,
+                }));
+                return;
+            }
             println!(
                 "  [{}/{} B] {:.2}/{:.2} GB — {label}",
                 self.done,

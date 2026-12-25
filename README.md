@@ -30,6 +30,10 @@ AppImage: скачать, сделать исполняемым, запусти�
     openubi connect setup --installer UbisoftConnectInstaller.exe
     openubi connect status
 
+### Для плагинов: `openubi-cli`
+
+Та же командная строка без окна, с выводом в JSON. Описание и готовый модуль для Decky: [docs/PLUGIN.md](docs/PLUGIN.md).
+
 Журналы: `~/.local/share/openubi/logs`.
 
 ## Сборка

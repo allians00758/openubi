@@ -1,0 +1,12 @@
+[package]
+name = "openubi-cli"
+description = "OpenUbi without its window: a program for plugins and scripts"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+fake-server = ["openubi-engine/fake-server"]
+
+[dependencies]
+openubi-engine = { path = "../engine" }
