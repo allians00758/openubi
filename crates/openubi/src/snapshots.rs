@@ -7,7 +7,7 @@ use iced_test::simulator::Simulator;
 use openubi_engine::games::{Game, Library};
 use openubi_engine::store::{Install, Installs, Settings};
 
-use crate::app::{App, Download, Message, Notice, Page, Phase};
+use crate::app::{Account, App, Download, Failure, Message, Notice, Page, Phase};
 use crate::{jobs, theme, view};
 
 fn app(language: &str) -> App {
@@ -25,7 +25,7 @@ fn app(language: &str) -> App {
     };
     let installs = Installs([(0, install("Copper Fleet", "b", true)), (3, install("Northwatch", "a", true)), (4, install("Red Dune Rally", "b", false))].into());
     let settings = Settings { language: language.into(), install_root: "/home/deck/Games/OpenUbi".into(), ..Settings::default() };
-    App::new(settings, installs, Library { account: "DeckPlayer".into(), games }, true)
+    App::new(settings, installs, Library { account: "DeckPlayer".into(), games }, Account::In)
 }
 
 fn text() -> iced::Settings {
@@ -78,9 +78,14 @@ fn every_page_draws_in_both_languages() {
         app.downloads.insert(0, running);
         app.page = Page::Downloads;
         draw(&app, &format!("downloads-{language}"));
-        app.sign_in_open = true;
         app.browser = Some("Google Chrome".into());
+        app.signed_in = Account::Out { expired: false };
         draw(&app, &format!("sign-in-{language}"));
+        app.signed_in = Account::Out { expired: true };
+        app.steam_login = true;
+        draw(&app, &format!("sign-in-expired-{language}"));
+        app.signed_in = Account::Checking;
+        draw(&app, &format!("checking-{language}"));
     }
 }
 
@@ -98,6 +103,48 @@ fn clicks_lead_where_they_say() {
     click(&mut app, "Installed");
     assert_eq!(app.shown().len(), 3);
     assert!(app.has_update(3) && !app.has_update(0) && !app.has_update(4));
+}
+
+fn shows(app: &App, label: &str) -> bool {
+    Simulator::with_size(text(), (1280.0, 800.0), view::view(app)).find(label).is_ok()
+}
+
+#[test]
+fn without_an_account_there_is_only_the_sign_in_page() {
+    let mut app = app("en");
+    let games = app.library.clone();
+    assert!(shows(&app, "Copper Fleet"));
+    app.page = Page::Settings;
+    app.refreshing = true;
+    app.downloads[0].phase = Phase::Queued;
+    // What signing out does once the session is deleted.
+    let _ = app.need_sign_in(false);
+    assert!(shows(&app, "Sign in to your Ubisoft account"));
+    for hidden in ["Library", "Settings", "Copper Fleet", "Red Dune Rally"] {
+        assert!(!shows(&app, hidden), "{hidden}");
+    }
+    assert_eq!(app.download(4).unwrap().phase, Phase::Paused);
+    // Neither Escape nor a late answer brings the library back.
+    let _ = app.update(Message::Back);
+    let _ = app.update(Message::Refreshed(0, Ok(games.clone())));
+    let _ = app.update(Message::Open(Page::Library));
+    assert!(app.library.games.is_empty());
+    assert!(shows(&app, "Sign in to your Ubisoft account") && !shows(&app, "Library"));
+    // Signing in does.
+    let _ = app.update(Message::SignedIn(Ok("DeckPlayer".into())));
+    let _ = app.update(Message::Refreshed(2, Ok(games)));
+    assert!(shows(&app, "Copper Fleet"));
+}
+
+#[test]
+fn an_old_session_is_checked_before_anything_shows() {
+    let mut app = app("en");
+    app.signed_in = Account::Checking;
+    assert!(shows(&app, "Checking your sign-in\u{2026}") && !shows(&app, "Copper Fleet"));
+    let _ = app.update(Message::Refreshed(0, Err(Failure::Other("offline".into()))));
+    assert!(shows(&app, "Copper Fleet"), "no connection is not a sign-out");
+    let _ = app.update(Message::Refreshed(0, Err(Failure::SignIn)));
+    assert!(shows(&app, "Your session has ended, sign in again") && !shows(&app, "Copper Fleet"));
 }
 
 #[test]

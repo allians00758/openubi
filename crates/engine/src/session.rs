@@ -63,6 +63,9 @@ async fn new_demux_ticket() -> Result<String> {
                 .context("exchanging the renewed session")?
         }
     };
+    if config::load_auth()?.is_none() {
+        return Err(SignInNeeded.into());
+    }
     config::save_demux_ticket(&DemuxTicket {
         ticket: exchanged.ticket.clone(),
         expiration: exchanged.expiration,
@@ -112,6 +115,10 @@ async fn renew_once(session: &config::Auth) -> Result<config::Auth> {
             }
             if fresh.remember_me_ticket.is_empty() {
                 fresh.remember_me_ticket = session.remember_me_ticket.clone();
+            }
+            // The user may have signed out, or in as someone else, meanwhile.
+            if config::load_auth()?.is_none_or(|now| now.ticket != session.ticket) {
+                return Err(SignInNeeded.into());
             }
             config::save_auth(&fresh)?;
             println!("[auth] session renewed");

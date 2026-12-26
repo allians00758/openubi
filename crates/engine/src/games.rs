@@ -58,7 +58,8 @@ impl Library {
 pub async fn refresh() -> Result<Library> {
     let (mut demux, _) = session::connect().await?;
     let games = owned(&mut demux).await?;
-    let account = crate::config::load_auth()?.map(|a| a.name_on_platform).unwrap_or_default();
+    // Signed out in the meantime: nothing of the account is kept.
+    let account = crate::config::load_auth()?.ok_or(session::SignInNeeded)?.name_on_platform;
     let library = Library { account, games };
     write_private(&data_dir()?.join("library.json"), &serde_json::to_string(&library)?)?;
     Ok(library)

@@ -95,15 +95,27 @@ pub enum LoginVia {
     Ticket,
 }
 
+/// Whether there is an account. Everything but the sign-in page is only shown
+/// with one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Account {
+    In,
+    /// The stored session has run out and is being renewed.
+    Checking,
+    /// `expired`: Ubisoft ended the session, rather than the user.
+    Out { expired: bool },
+}
+
 pub struct App {
     pub settings: Settings,
     pub installs: Installs,
     pub library: Library,
-    pub signed_in: bool,
+    pub signed_in: Account,
+    /// Counts sign-ins and sign-outs, to tell late answers for an earlier one.
+    session: u32,
     pub refreshing: bool,
     /// The sign-in that is under way.
     pub signing_in: Option<LoginVia>,
-    pub sign_in_open: bool,
     pub steam_login: bool,
     pub browser: Option<String>,
     pub ticket: String,
@@ -152,10 +164,9 @@ pub enum Message {
     Filter(Filter),
     Search(String),
     Refresh,
-    Refreshed(Result<Library, Failure>),
+    Refreshed(u32, Result<Library, Failure>),
     Cover(u32, Option<Handle>),
     Background(u32, Option<Handle>),
-    ShowSignIn(bool),
     LoginWays { steam: bool, browser: Option<String> },
     SignIn(LoginVia),
     Ticket(String),
@@ -195,7 +206,7 @@ pub enum Message {
 }
 
 impl App {
-    pub fn new(settings: Settings, installs: Installs, library: Library, signed_in: bool) -> App {
+    pub fn new(settings: Settings, installs: Installs, library: Library, signed_in: Account) -> App {
         // Whatever was not finished waits for the user.
         let downloads = installs
             .0
@@ -208,9 +219,9 @@ impl App {
             installs,
             library,
             signed_in,
+            session: 0,
             refreshing: false,
             signing_in: None,
-            sign_in_open: !signed_in,
             steam_login: false,
             browser: None,
             ticket: String::new(),
@@ -231,12 +242,19 @@ impl App {
     }
 
     fn boot() -> (App, Task<Message>) {
-        let signed_in = config::load_auth().ok().flatten().is_some_and(|auth| !auth.ticket.is_empty());
-        let library = Library::cached().unwrap_or_default();
+        let signed_in = match config::load_auth().ok().flatten().filter(|auth| !auth.ticket.is_empty()) {
+            Some(auth) if auth.is_expired() => Account::Checking,
+            Some(_) => Account::In,
+            None => Account::Out { expired: false },
+        };
+        let library = match signed_in {
+            Account::Out { .. } => Library::default(),
+            _ => Library::cached().unwrap_or_default(),
+        };
         let mut app = App::new(Settings::load(), Installs::load(), library, signed_in);
         app.protons = proton::installed().into_iter().map(|proton| proton.name).collect();
         app.look_at_connect();
-        let first = if signed_in { app.refresh() } else { login_ways() };
+        let first = if matches!(signed_in, Account::Out { .. }) { login_ways() } else { app.refresh() };
         let covers = app.load_covers();
         (app, Task::batch([first, covers]))
     }
@@ -318,7 +336,8 @@ impl App {
 
     fn refresh(&mut self) -> Task<Message> {
         self.refreshing = true;
-        Task::perform(async { games::refresh().await.map_err(Failure::from) }, Message::Refreshed)
+        let session = self.session;
+        Task::perform(async { games::refresh().await.map_err(Failure::from) }, move |result| Message::Refreshed(session, result))
     }
 
     fn load_covers(&self) -> Task<Message> {
@@ -351,10 +370,30 @@ impl App {
         }
     }
 
-    fn need_sign_in(&mut self) -> Task<Message> {
-        self.signed_in = false;
-        self.sign_in_open = true;
+    /// Back to the sign-in page, with nothing of the account left to see.
+    pub fn need_sign_in(&mut self, expired: bool) -> Task<Message> {
+        self.signed_in = Account::Out { expired };
+        self.session += 1;
+        self.refreshing = false;
+        self.library = Library::default();
+        self.covers.clear();
+        self.background = None;
+        self.page = Page::Library;
+        self.search.clear();
+        self.filter = Filter::All;
+        self.confirm_remove = None;
+        self.notice = None;
+        self.pause_all();
         login_ways()
+    }
+
+    fn pause_all(&mut self) {
+        for download in &mut self.downloads {
+            download.phase = Phase::Paused;
+            if let Some(pid) = download.pid {
+                jobs::stop(pid);
+            }
+        }
     }
 
     /// Queues a download, or starts it when nothing else loads.
@@ -413,24 +452,27 @@ impl App {
             }
             Message::Back => {
                 self.confirm_remove = None;
-                if self.sign_in_open && (self.signed_in || !self.library.games.is_empty()) {
-                    self.sign_in_open = false;
-                } else {
-                    self.page = Page::Library;
-                }
+                self.page = Page::Library;
             }
             Message::Filter(filter) => self.filter = filter,
             Message::Search(text) => self.search = text,
-            Message::Refresh if self.signed_in && !self.refreshing => return self.refresh(),
+            Message::Refresh if self.signed_in == Account::In && !self.refreshing => return self.refresh(),
             Message::Refresh => {}
-            Message::Refreshed(result) => {
+            // Asked for before a sign-out: not this account's any more.
+            Message::Refreshed(session, _) if session != self.session => {}
+            Message::Refreshed(_, result) => {
                 self.refreshing = false;
+                if !matches!(result, Err(Failure::SignIn)) {
+                    // Without a connection the last list serves: Ubisoft has
+                    // not turned the session down.
+                    self.signed_in = Account::In;
+                }
                 match result {
                     Ok(library) => {
                         self.library = library;
                         return self.load_covers();
                     }
-                    Err(Failure::SignIn) => return self.need_sign_in(),
+                    Err(Failure::SignIn) => return self.need_sign_in(true),
                     Err(Failure::Other(error)) => {
                         let text = self.t("Не удалось обновить библиотеку", "The library could not be refreshed");
                         self.fail(format!("{text}: {error}"));
@@ -438,7 +480,9 @@ impl App {
                 }
             }
             Message::Cover(id, cover) => {
-                if let Some(cover) = cover {
+                if let Some(cover) = cover
+                    && self.game(id).is_some()
+                {
                     self.covers.insert(id, cover);
                 }
             }
@@ -447,12 +491,6 @@ impl App {
                     && self.page == Page::Game(id)
                 {
                     self.background = Some((id, art));
-                }
-            }
-            Message::ShowSignIn(open) => {
-                self.sign_in_open = open;
-                if open {
-                    return login_ways();
                 }
             }
             Message::LoginWays { steam, browser } => {
@@ -481,8 +519,9 @@ impl App {
                 self.signing_in = None;
                 match result {
                     Ok(_) => {
-                        self.signed_in = true;
-                        self.sign_in_open = false;
+                        self.signed_in = Account::In;
+                        self.session += 1;
+                        self.notice = None;
                         return self.refresh();
                     }
                     Err(Failure::Other(error)) => {
@@ -493,13 +532,12 @@ impl App {
                 }
             }
             Message::SignOut => {
-                if let Err(error) = cli::sign_out() {
+                let result = cli::sign_out();
+                let task = self.need_sign_in(false);
+                if let Err(error) = result {
                     self.fail(format!("{error:#}"));
                 }
-                self.library = Library::default();
-                self.covers.clear();
-                self.page = Page::Library;
-                return self.need_sign_in();
+                return task;
             }
             Message::Install(id) => return self.queue(id, false),
             Message::Verify(id) => return self.queue(id, true),
@@ -688,7 +726,7 @@ impl App {
                     download.error = Some(text.clone());
                     let name = download.name.clone();
                     if status == cli::EXIT_SIGN_IN {
-                        return self.need_sign_in();
+                        return self.need_sign_in(true);
                     }
                     self.fail(format!("{name}: {text}"));
                 }

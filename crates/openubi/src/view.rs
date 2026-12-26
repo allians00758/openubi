@@ -7,7 +7,7 @@ use iced::widget::{
 use iced::{Alignment, Color, ContentFit, Element, Fill, Length, Shrink, font};
 use openubi_engine::games::Game;
 
-use crate::app::{App, Download, Filter, LoginVia, Message, Page, Phase, Work};
+use crate::app::{Account, App, Download, Filter, LoginVia, Message, Page, Phase, Work};
 use crate::theme;
 
 type El<'a> = Element<'a, Message>;
@@ -39,8 +39,10 @@ impl std::fmt::Display for GameLanguage {
 }
 
 pub fn view(app: &App) -> El<'_> {
-    if app.sign_in_open {
-        return with_notice(app, sign_in(app));
+    match app.signed_in {
+        Account::In => {}
+        Account::Checking => return checking(app),
+        Account::Out { expired } => return with_notice(app, sign_in(app, expired)),
     }
     let page = match app.page {
         Page::Library => library(app),
@@ -127,15 +129,21 @@ fn side(app: &App) -> El<'_> {
             .on_press(Message::Open(Page::Downloads)),
         );
     }
-    let account: El<'_> = if app.signed_in {
-        container(label(app.library.account.as_str(), 14, theme::SOFT)).padding([10, 14]).into()
-    } else {
-        action(app.t("Войти", "Sign in"), Some(Message::ShowSignIn(true))).width(Fill).into()
-    };
+    let account = container(label(app.library.account.as_str(), 14, theme::SOFT)).padding([10, 14]);
     container(column.push(account)).width(230).height(Fill).padding(12).style(theme::filled(theme::SIDE, 0.0)).into()
 }
 
-fn sign_in(app: &App) -> El<'_> {
+fn checking(app: &App) -> El<'_> {
+    container(
+        column![title("OpenUbi", 34), label(app.t("Проверяю вход\u{2026}", "Checking your sign-in\u{2026}"), 16, theme::SOFT)]
+            .spacing(12)
+            .align_x(Alignment::Center),
+    )
+    .center(Fill)
+    .into()
+}
+
+fn sign_in(app: &App, expired: bool) -> El<'_> {
     let idle = app.signing_in.is_none();
     let steam = button(text(app.t("Войти через Steam", "Sign in through Steam")).size(16).width(Fill).center())
         .padding(14)
@@ -153,6 +161,14 @@ fn sign_in(app: &App) -> El<'_> {
         .on_press_maybe((idle && app.browser.is_some()).then_some(Message::SignIn(LoginVia::Browser)));
     let mut form = column![
         title("OpenUbi", 34),
+        title(
+            if expired {
+                app.t("Сессия закончилась, войдите снова", "Your session has ended, sign in again")
+            } else {
+                app.t("Войдите в аккаунт Ubisoft", "Sign in to your Ubisoft account")
+            },
+            20,
+        ),
         label(
             app.t(
                 "Вход выполняется на настоящей странице Ubisoft. Пароль вводится только там, OpenUbi его не видит.",
@@ -203,14 +219,7 @@ fn sign_in(app: &App) -> El<'_> {
             .spacing(8),
         );
     let other = if app.settings.language == "ru" { ("en", "English") } else { ("ru", "Русский") };
-    let mut foot = row![button(label(other.1, 14, theme::SOFT)).style(theme::link).on_press(Message::Language(other.0))].spacing(8);
-    if !app.library.games.is_empty() || !app.installs.0.is_empty() {
-        foot = foot.push(
-            button(label(app.t("Продолжить без входа", "Continue without signing in"), 14, theme::SOFT))
-                .style(theme::link)
-                .on_press(Message::ShowSignIn(false)),
-        );
-    }
+    let foot = button(label(other.1, 14, theme::SOFT)).style(theme::link).on_press(Message::Language(other.0));
     container(form.push(foot)).center(Fill).padding(24).into()
 }
 
@@ -225,7 +234,7 @@ fn library(app: &App) -> El<'_> {
         tab(if app.settings.language == "ru" { "Избранные" } else { "Favorites" }, Filter::Favorites),
         space().width(Fill),
         text_input(app.t("Поиск", "Search"), &app.search).on_input(Message::Search).width(220).padding(10).size(15).style(theme::input),
-        action(refresh, (app.signed_in && !app.refreshing).then_some(Message::Refresh)),
+        action(refresh, (!app.refreshing).then_some(Message::Refresh)),
     ]
     .spacing(8)
     .align_y(Alignment::Center);
@@ -531,12 +540,13 @@ fn settings(app: &App) -> El<'_> {
             line(t("Язык", "Language"), row![choice("Русский", "ru"), choice("English", "en")].spacing(6).into()),
             line(
                 t("Аккаунт Ubisoft", "Ubisoft account"),
-                if app.signed_in {
-                    row![label(app.library.account.clone(), 15, theme::SOFT), action(t("Выйти", "Sign out"), app.downloads.iter().all(|d| d.pid.is_none()).then_some(Message::SignOut))]
-                        .spacing(14).align_y(Alignment::Center).into()
-                } else {
-                    action(t("Войти", "Sign in"), Some(Message::ShowSignIn(true))).into()
-                },
+                row![
+                    label(app.library.account.clone(), 15, theme::SOFT),
+                    action(t("Выйти", "Sign out"), Some(Message::SignOut)),
+                ]
+                .spacing(14)
+                .align_y(Alignment::Center)
+                .into(),
             ),
         ]),
         section(t("Игры", "Games"), vec![
